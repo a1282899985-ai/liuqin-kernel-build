@@ -1,0 +1,82 @@
+name: Build liuqin 8 GB CSOT kernel
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: macos-26-intel
+    timeout-minutes: 240
+    env:
+      LIUQIN_RAM_GB: "8"
+      UNIXNU_IPSW_BUILD: "26C5035r"
+      UNIXNU_XNU_TARGET: macosx
+      UNIXNU_IPSW_JOBS: "4"
+      JOBS: "4"
+    steps:
+      - name: Check out pinned device source
+        uses: actions/checkout@v4
+        with:
+          repository: goog729le-lang/xiaomi-pad-6pro-2-macos
+          ref: d801648e831029e4d6957daecb68370b61534524
+          path: source
+          persist-credentials: false
+      - name: Verify Xcode and free disk
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app in /Applications/Xcode_26*.app /Applications/Xcode.app; do
+            if [[ -d "$app/Contents/Developer/Platforms/iPhoneOS.platform" ]]; then
+              chosen="$app/Contents/Developer"
+            fi
+          done
+          : "${chosen:?Xcode with iPhoneOS SDK is missing}"
+          echo "DEVELOPER_DIR=$chosen" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$chosen" xcodebuild -version
+          DEVELOPER_DIR="$chosen" xcrun --sdk iphoneos --show-sdk-version
+          df -h .
+      - name: Prepare build tools and pinned core
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash source/scripts/build-mac.sh tools
+          bash source/scripts/build-mac.sh sources
+          test "$(git -C UniXNU rev-parse HEAD)" = 733ec93c4b6e41e9b08eef71c7062a9f4758418f
+          printf '%s\n' "$PWD/tools/env/bin" "$PWD/tools/bin" "$PWD/tools/cargo/bin" >> "$GITHUB_PATH"
+          echo "UNIXNU_UEFI=$PWD/uefi-sheng" >> "$GITHUB_ENV"
+      - name: Prepare 8 GB CSOT profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(python3 source/scripts/liuqin_variant.py --ram 8 --touch-fw)" = 0
+          variant="$(python3 source/scripts/liuqin_variant.py --ram 8 --prepare "$PWD/source/build/liuqin-device-8gb")"
+          echo "UNIXNU_DEVICE=$variant" >> "$GITHUB_ENV"
+          apply_patches() {
+            local group="$1" dir="$2" patch
+            shopt -s nullglob
+            for patch in "$PWD/source/patches/$group/"*.patch; do
+              if git -C "$dir" apply --check "$patch"; then
+                git -C "$dir" apply "$patch"
+              else
+                git -C "$dir" apply --reverse --check "$patch"
+              fi
+            done
+          }
+          apply_patches adrenometal UniXNU/drivers/AdrenoMetal
+          apply_patches gopframebuffer UniXNU/drivers/GopFramebuffer
+          apply_patches applekeystorestate UniXNU/drivers/AppleKeyStoreState
+          apply_patches darwinboot UniXNU/drivers/DarwinBoot
+          cd UniXNU
+          ./unixnu defconfig liuqin_macos_defconfig -D "$variant" --os macos-27
+          ./unixnu fetch -D "$variant" --os macos-27
+      - name: Compile kernel and verify the Mach-O
+        working-directory: UniXNU
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./unixnu build kernel -D "$UNIXNU_DEVICE" --os macos-27
+          kernel="out/liuqin/macos-27.3-26C5035r/liuqin_macos/kernel/kernel.macho"
+          test -s "$kernel"
+          file "$kernel"
+          xcrun otool -hv "$kernel"
+          shasum -a 256 "$kernel"
